@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Выгрузка остатков beautyscale.by (Tilda) в формат 103.by и загрузка на их FTP.
+
+Источник: постоянная ссылка на YML-фид магазина Tilda (Магазин -> Синхронизации -> YML).
+Результат: CSV по требованиям 103.by (поля apteka, drug, id, producer, country, count,
+price, barcode; цена с запятой) и, если заданы доступы, загрузка файла на FTP 103.by.
+
+Только стандартная библиотека Python 3. Настройки берутся из переменных окружения
+(файл .env рядом со скриптом или путь в BS103_ENV), см. config.example.env.
+
+Запуск:
+  python3 tilda_yml_to_103.py                 # скачать фид, собрать CSV, загрузить на FTP
+  python3 tilda_yml_to_103.py --no-upload     # только собрать CSV
+  python3 tilda_yml_to_103.py --yml file.yml  # взять фид из файла (для проверки)
+"""
+import argparse
+import csv
+import ftplib
+import io
+import json
+import os
+import re
+import sys
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+FIELDS = ["apteka", "drug", "id", "producer", "country", "count", "price", "barcode"]
+
+
+def load_env(path):
+    """Простой загрузчик KEY=VALUE, не перезаписывает уже заданные переменные."""
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+def cfg(name, default=""):
+    return os.environ.get(name, default)
+
+
+def fetch_yml(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "beautyscale-103-export/1.0"})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return resp.read()
+
+
+def load_brands(path):
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return {}
+
+
+def load_barcodes(path):
+    """Необязательная таблица штрихкодов: CSV с колонками id;barcode (id = UID товара в Tilda)."""
+    if not path.exists():
+        return {}
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        return {r["id"].strip(): r["barcode"].strip()
+                for r in csv.DictReader(f, delimiter=";") if r.get("id") and r.get("barcode")}
+
+
+def text(el, tag):
+    node = el.find(tag)
+    return (node.text or "").strip() if node is not None and node.text else ""
+
+
+def param(el, names):
+    for p in el.findall("param"):
+        if (p.get("name") or "").strip().lower() in names and p.text:
+            return p.text.strip()
+    return ""
+
+
+def build_rows(yml_bytes, brands, apteka, exclude_re, only_in_stock=True, only_with_brand=True,
+               barcodes=None):
+    barcodes = barcodes or {}
+    root = ET.fromstring(yml_bytes)
+    feed_date = root.get("date", "")
+    rows, skipped = [], {"no_stock": 0, "excluded": 0, "no_price": 0, "no_brand": 0}
+    seen = set()
+    for offer in root.iter("offer"):
+        name = re.sub(r"\s+", " ", text(offer, "name").lstrip("#& ")).strip()
+        oid = offer.get("id", "").strip()
+        if not oid or oid in seen:
+            continue
+        seen.add(oid)
+        if exclude_re and re.search(exclude_re, name, re.I):
+            skipped["excluded"] += 1
+            continue
+        count_raw = text(offer, "count")
+        try:
+            count = int(float(count_raw)) if count_raw else 0
+        except ValueError:
+            count = 0
+        if only_in_stock and count <= 0:
+            skipped["no_stock"] += 1
+            continue
+        price_raw = text(offer, "price")
+        if not price_raw:
+            skipped["no_price"] += 1
+            continue
+        price = f"{float(price_raw):.2f}".replace(".", ",")
+        vendor = text(offer, "vendor")
+        if only_with_brand and not vendor:
+            skipped["no_brand"] += 1
+            continue
+        brand = brands.get(vendor, {})
+        barcode = barcodes.get(oid) or text(offer, "barcode") or param(offer, {"штрихкод", "штрих-код", "barcode", "ean"})
+        rows.append({
+            "apteka": apteka,
+            "drug": name,
+            "id": oid,
+            "producer": brand.get("producer") or vendor,
+            "country": brand.get("country", ""),
+            "count": str(count),
+            "price": price,
+            "barcode": barcode,
+        })
+    rows.sort(key=lambda r: r["drug"].lower())
+    return rows, skipped, feed_date
+
+
+def to_csv_bytes(rows, encoding, delimiter):
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=FIELDS, delimiter=delimiter,
+                            quoting=csv.QUOTE_MINIMAL, lineterminator="\r\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return buf.getvalue().encode(encoding, errors="replace")
+
+
+def upload_ftp(data, remote_name):
+    host, user, password = cfg("FTP_HOST"), cfg("FTP_USER"), cfg("FTP_PASS")
+    if not (host and user and password):
+        return "пропущено: не заданы FTP_HOST / FTP_USER / FTP_PASS"
+    port = int(cfg("FTP_PORT", "21"))
+    use_tls = cfg("FTP_TLS", "0") == "1"
+    ftp = ftplib.FTP_TLS() if use_tls else ftplib.FTP()
+    ftp.connect(host, port, timeout=60)
+    ftp.login(user, password)
+    if use_tls:
+        ftp.prot_p()
+    ftp.set_pasv(cfg("FTP_PASSIVE", "1") == "1")
+    if cfg("FTP_DIR"):
+        ftp.cwd(cfg("FTP_DIR"))
+    tmp_name = remote_name + ".tmp"
+    ftp.storbinary(f"STOR {tmp_name}", io.BytesIO(data))
+    try:
+        ftp.delete(remote_name)
+    except ftplib.error_perm:
+        pass
+    ftp.rename(tmp_name, remote_name)
+    size = ftp.size(remote_name)
+    ftp.quit()
+    return f"загружено {remote_name} на {host}, размер на сервере {size} байт"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--yml", help="взять фид из локального файла вместо ссылки")
+    ap.add_argument("--no-upload", action="store_true", help="не загружать на FTP")
+    ap.add_argument("--out", help="куда сохранить файл (по умолчанию out/<FILE_NAME>)")
+    args = ap.parse_args()
+
+    load_env(Path(os.environ.get("BS103_ENV", HERE / ".env")))
+
+    file_name = cfg("FILE_NAME", "beautyscale_minsk.csv")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,45}", file_name):
+        sys.exit("FILE_NAME: только латиница, цифры, _ . -, не длиннее 45 символов (требование 103.by)")
+
+    yml = Path(args.yml).read_bytes() if args.yml else fetch_yml(cfg("YML_URL"))
+    brands = load_brands(Path(cfg("BRANDS_FILE", str(HERE / "brands.json"))))
+    rows, skipped, feed_date = build_rows(
+        yml, brands,
+        apteka=cfg("APTEKA", "Beautyscale, г. Минск, ул. Киселёва, 67"),
+        exclude_re=cfg("EXCLUDE_REGEX", r"^\s*сертификат"),
+        only_in_stock=cfg("ONLY_IN_STOCK", "1") == "1",
+        only_with_brand=cfg("ONLY_WITH_BRAND", "1") == "1",
+        barcodes=load_barcodes(Path(cfg("BARCODES_FILE", str(HERE / "barcodes.csv")))),
+    )
+    if not rows:
+        sys.exit("В фиде нет товаров для выгрузки, файл не отправлен (защита от пустой выгрузки)")
+
+    data = to_csv_bytes(rows, cfg("ENCODING", "utf-8-sig"), cfg("DELIMITER", ";"))
+    remote_name = file_name
+    if cfg("ZIP", "0") == "1":
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr(file_name, data)
+        data, remote_name = zbuf.getvalue(), Path(file_name).with_suffix(".zip").name
+
+    out = Path(args.out) if args.out else HERE / "out" / remote_name
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(data)
+
+    no_barcode = sum(1 for r in rows if not r["barcode"])
+    no_country = sum(1 for r in rows if not r["country"])
+    result = "пропущено: --no-upload" if args.no_upload else upload_ftp(data, remote_name)
+    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} фид от {feed_date}: строк {len(rows)}, "
+          f"пропущено {skipped}, без штрихкода {no_barcode}, без страны {no_country}; "
+          f"файл {out}; FTP: {result}")
+
+
+if __name__ == "__main__":
+    main()
