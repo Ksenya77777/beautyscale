@@ -3,7 +3,9 @@
 
 Источник: постоянная ссылка на YML-фид магазина Tilda (Магазин -> Синхронизации -> YML).
 Результат: CSV по требованиям 103.by (поля apteka, drug, id, producer, country, count,
-price, barcode; цена с запятой) и, если заданы доступы, загрузка файла на FTP 103.by.
+price, barcode; цена с запятой) и, если заданы доступы, загрузка на FTP 103.by.
+Точки продаж 103.by (id и название) берутся из points.json: на каждую точку свой файл,
+id точки в имени файла (FILE_NAME с {id}), остатки одинаковые (один склад в Tilda).
 
 Только стандартная библиотека Python 3. Настройки берутся из переменных окружения
 (файл .env рядом со скриптом или путь в BS103_ENV), см. config.example.env.
@@ -57,6 +59,13 @@ def load_brands(path):
     if path.exists():
         return json.loads(path.read_text(encoding="utf-8"))
     return {}
+
+
+def load_points(path):
+    """Точки продаж 103.by: [{"id": "...", "apteka": "..."}]. Нет файла: одна точка из APTEKA."""
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    return [{"id": "", "apteka": cfg("APTEKA", "Beautyscale, г. Минск, ул. Киселёва, 67")}]
 
 
 def load_barcodes(path):
@@ -138,7 +147,8 @@ def to_csv_bytes(rows, encoding, delimiter):
     return buf.getvalue().encode(encoding, errors="replace")
 
 
-def upload_ftp(data, remote_name):
+def upload_ftp(files):
+    """files: список (имя на FTP, байты). Одно подключение на все файлы."""
     host, user, password = cfg("FTP_HOST"), cfg("FTP_USER"), cfg("FTP_PASS")
     if not (host and user and password):
         return "пропущено: не заданы FTP_HOST / FTP_USER / FTP_PASS"
@@ -150,38 +160,51 @@ def upload_ftp(data, remote_name):
     if use_tls:
         ftp.prot_p()
     ftp.set_pasv(cfg("FTP_PASSIVE", "1") == "1")
-    if cfg("FTP_DIR"):
-        ftp.cwd(cfg("FTP_DIR"))
-    tmp_name = remote_name + ".tmp"
-    ftp.storbinary(f"STOR {tmp_name}", io.BytesIO(data))
-    try:
-        ftp.delete(remote_name)
-    except ftplib.error_perm:
-        pass
-    ftp.rename(tmp_name, remote_name)
-    size = ftp.size(remote_name)
+    ftp_dir = cfg("FTP_DIR").strip("/")
+    if ftp_dir:
+        try:
+            ftp.cwd(ftp_dir)
+        except ftplib.error_perm:
+            # Логин может сразу попадать в нужную папку
+            if not ftp.pwd().rstrip("/").endswith("/" + ftp_dir):
+                raise
+    done = []
+    for remote_name, data in files:
+        # Файл перезаписывается сразу под своим именем: на FTP 103.by не остаётся лишних файлов.
+        ftp.storbinary(f"STOR {remote_name}", io.BytesIO(data))
+        try:
+            size = ftp.size(remote_name)
+        except ftplib.error_perm:
+            size = "?"
+        done.append(f"{remote_name} ({size} байт)")
+    where = f"{host}/{cfg('FTP_DIR')}".rstrip("/")
     ftp.quit()
-    return f"загружено {remote_name} на {host}, размер на сервере {size} байт"
+    return f"загружено на {where}: " + ", ".join(done)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--yml", help="взять фид из локального файла вместо ссылки")
     ap.add_argument("--no-upload", action="store_true", help="не загружать на FTP")
-    ap.add_argument("--out", help="куда сохранить файл (по умолчанию out/<FILE_NAME>)")
+    ap.add_argument("--out", help="папка для файлов (по умолчанию out/)")
     args = ap.parse_args()
 
     load_env(Path(os.environ.get("BS103_ENV", HERE / ".env")))
 
-    file_name = cfg("FILE_NAME", "beautyscale_minsk.csv")
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,45}", file_name):
-        sys.exit("FILE_NAME: только латиница, цифры, _ . -, не длиннее 45 символов (требование 103.by)")
+    points = load_points(Path(cfg("POINTS_FILE", str(HERE / "points.json"))))
+    name_tpl = cfg("FILE_NAME", "beautyscale_{id}.csv")
+    if len(points) > 1 and "{id}" not in name_tpl:
+        sys.exit("FILE_NAME должен содержать {id}: точек несколько, у каждой свой файл")
+    for pt in points:
+        fn = name_tpl.format(id=pt["id"])
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,45}", fn):
+            sys.exit(f"{fn}: только латиница, цифры, _ . -, не длиннее 45 символов (требование 103.by)")
 
     yml = Path(args.yml).read_bytes() if args.yml else fetch_yml(cfg("YML_URL"))
     brands = load_brands(Path(cfg("BRANDS_FILE", str(HERE / "brands.json"))))
     rows, skipped, feed_date = build_rows(
         yml, brands,
-        apteka=cfg("APTEKA", "Beautyscale, г. Минск, ул. Киселёва, 67"),
+        apteka="",
         exclude_re=cfg("EXCLUDE_REGEX", r"^\s*сертификат"),
         only_in_stock=cfg("ONLY_IN_STOCK", "1") == "1",
         only_with_brand=cfg("ONLY_WITH_BRAND", "1") == "1",
@@ -190,24 +213,28 @@ def main():
     if not rows:
         sys.exit("В фиде нет товаров для выгрузки, файл не отправлен (защита от пустой выгрузки)")
 
-    data = to_csv_bytes(rows, cfg("ENCODING", "utf-8-sig"), cfg("DELIMITER", ";"))
-    remote_name = file_name
-    if cfg("ZIP", "0") == "1":
-        zbuf = io.BytesIO()
-        with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
-            z.writestr(file_name, data)
-        data, remote_name = zbuf.getvalue(), Path(file_name).with_suffix(".zip").name
-
-    out = Path(args.out) if args.out else HERE / "out" / remote_name
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(data)
+    out_dir = Path(args.out) if args.out else HERE / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    files = []
+    for pt in points:
+        file_name = name_tpl.format(id=pt["id"])
+        pt_rows = [dict(r, apteka=pt["apteka"]) for r in rows]
+        data = to_csv_bytes(pt_rows, cfg("ENCODING", "utf-8-sig"), cfg("DELIMITER", ";"))
+        remote_name = file_name
+        if cfg("ZIP", "0") == "1":
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
+                z.writestr(file_name, data)
+            data, remote_name = zbuf.getvalue(), Path(file_name).with_suffix(".zip").name
+        (out_dir / remote_name).write_bytes(data)
+        files.append((remote_name, data))
 
     no_barcode = sum(1 for r in rows if not r["barcode"])
     no_country = sum(1 for r in rows if not r["country"])
-    result = "пропущено: --no-upload" if args.no_upload else upload_ftp(data, remote_name)
-    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} фид от {feed_date}: строк {len(rows)}, "
-          f"пропущено {skipped}, без штрихкода {no_barcode}, без страны {no_country}; "
-          f"файл {out}; FTP: {result}")
+    result = "пропущено: --no-upload" if args.no_upload else upload_ftp(files)
+    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} фид от {feed_date}: строк {len(rows)} "
+          f"x точек {len(points)}, пропущено {skipped}, без штрихкода {no_barcode}, "
+          f"без страны {no_country}; папка {out_dir}; FTP: {result}")
 
 
 if __name__ == "__main__":
