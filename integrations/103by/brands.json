@@ -1,7 +1,26 @@
 {
-  "Armalla": {"producer": "Armalla", "country": ""},
-  "ICE Professional": {"producer": "ICE Professional", "country": ""},
-  "Hempz": {"producer": "Hempz", "country": ""},
-  "Solagift": {"producer": "Solagift", "country": ""},
-  "Natura Siberica": {"producer": "Natura Siberica", "country": ""}
+  "Armalla": {
+    "producer": "Armalla",
+    "country": "Канада"
+  },
+  "ICE Professional": {
+    "producer": "ICE Professional",
+    "country": "Россия"
+  },
+  "Hempz": {
+    "producer": "Hempz",
+    "country": "США"
+  },
+  "Solagift": {
+    "producer": "Solagift",
+    "country": "Россия-Австралия"
+  },
+  "Natura Siberica": {
+    "producer": "Natura Siberica",
+    "country": "Россия"
+  },
+  "Армалла": {
+    "producer": "Armalla",
+    "country": "Канада"
+  }
 }
