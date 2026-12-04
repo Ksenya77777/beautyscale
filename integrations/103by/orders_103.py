@@ -6,8 +6,9 @@
 или отклоняет заказ командой --set (позже кнопками в Telegram), статус уходит в 103.by,
 и 103.by отправляет покупателю SMS.
 
-Куда присылать заказы (Telegram или e-mail), решает клиент: пока заказы печатаются в
-журнал (NOTIFY=stdout). Описание API: API.md.
+Заказы приходят в Telegram-группу «Заказы 103.by» (NOTIFY=telegram, TG_BOT_TOKEN, TG_CHAT_ID в .env)
+с кнопками «Подтвердить» и «Отклонить»; нажатия кнопок скрипт забирает при следующем запуске (cron раз в минуту).
+NOTIFY=stdout печатает заказы в журнал. Описание API: API.md.
 
 Файлы рядом со скриптом:
   tokens.json   токены точек {"26838817": "<токен>", ...}, права 600, в git нет
@@ -124,13 +125,72 @@ def fmt_order(o, point_name):
     return "\n".join(lines)
 
 
-def notify(text):
-    """Куда отправлять, решает клиент. Пока только журнал."""
+def tg(method, **params):
+    url = f"https://api.telegram.org/bot{cfg('TG_BOT_TOKEN')}/{method}"
+    req = urllib.request.Request(url, data=json.dumps(params).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)["result"]
+
+
+def notify(text, order_id):
+    """Отправить заказ менеджеру. Возвращает id сообщения в Telegram (или None)."""
     mode = cfg("NOTIFY", "stdout")
     if mode == "stdout":
         print(text, flush=True)
-        return
-    raise SystemExit(f"NOTIFY={mode}: способ ещё не настроен")
+        return None
+    if mode == "telegram":
+        text = text.rsplit("\n", 1)[0]  # строку с командами --set в Telegram не показываем
+        kb = {"inline_keyboard": [[{"text": "Подтвердить", "callback_data": f"accepted:{order_id}"},
+                                   {"text": "Отклонить", "callback_data": f"rejected:{order_id}"}]]}
+        return tg("sendMessage", chat_id=cfg("TG_CHAT_ID"), text=text, reply_markup=kb)["message_id"]
+    raise SystemExit(f"NOTIFY={mode}: способ не поддерживается")
+
+
+def set_status(public_id, status, tokens, names, state, note=""):
+    """Сменить статус заказа в 103.by. Возвращает (успех, текст)."""
+    point = state["sent"].get(public_id, {}).get("point")
+    candidates = [point] if point in tokens else list(tokens)
+    body = {"status": status}
+    if note:
+        body["status_note"] = note
+    code, resp = 0, {}
+    for pid in candidates:
+        code, resp = api("PATCH", f"/pharmacy/orders/{public_id}", tokens[pid], body=body)
+        if code in (200, 202):
+            state["sent"].setdefault(public_id, {"point": pid})["status"] = status
+            return True, f"заказ {public_id} ({names.get(pid, pid)}): {STATUSES[status]}"
+    return False, f"заказ {public_id}: статус не изменён, ответ {code} {resp}"
+
+
+def process_buttons(tokens, names, state):
+    """Забрать нажатия кнопок «Подтвердить»/«Отклонить» из Telegram и передать в 103.by."""
+    updates = tg("getUpdates", offset=state.get("tg_offset", 0), timeout=0,
+                 allowed_updates=["callback_query"])
+    done = 0
+    for u in updates:
+        state["tg_offset"] = u["update_id"] + 1
+        cq = u.get("callback_query")
+        msg = (cq or {}).get("message") or {}
+        if not cq or str(msg.get("chat", {}).get("id")) != cfg("TG_CHAT_ID"):
+            continue  # чужие чаты игнорируем
+        status, _, public_id = (cq.get("data") or "").partition(":")
+        who = cq["from"].get("first_name") or cq["from"].get("username") or "сотрудник"
+        if status not in ("accepted", "rejected") or not public_id:
+            continue
+        if state["sent"].get(public_id, {}).get("status") in ("accepted", "rejected"):
+            tg("answerCallbackQuery", callback_query_id=cq["id"], text="Заказ уже обработан")
+            continue
+        ok, info = set_status(public_id, status, tokens, names, state)
+        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {info} (нажал {who})", flush=True)
+        tg("answerCallbackQuery", callback_query_id=cq["id"],
+           text="Готово, покупателю уйдёт SMS" if ok else "Не удалось, попробуйте ещё раз")
+        if ok:
+            mark = "ПОДТВЕРЖДЁН" if status == "accepted" else "ОТКЛОНЁН"
+            tg("editMessageText", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
+               text=f"{msg.get('text', '')}\n\n{mark}: {who}, {datetime.now():%d.%m %H:%M}")
+            done += 1
+    return done
 
 
 def main():
@@ -155,19 +215,10 @@ def main():
         public_id, status = args.set
         if status not in STATUSES:
             sys.exit(f"Статус: один из {', '.join(STATUSES)}")
-        point = state["sent"].get(public_id, {}).get("point")
-        candidates = [point] if point in tokens else list(tokens)
-        body = {"status": status}
-        if args.note:
-            body["status_note"] = args.note
-        for pid in candidates:
-            code, resp = api("PATCH", f"/pharmacy/orders/{public_id}", tokens[pid], body=body)
-            if code in (200, 202):
-                print(f"{now} заказ {public_id} ({names.get(pid, pid)}): {STATUSES[status]}, ответ {resp.get('data')}")
-                state["sent"].setdefault(public_id, {"point": pid})["status"] = status
-                save_json(state_path, state)
-                return
-        sys.exit(f"{now} заказ {public_id}: статус не изменён, последний ответ {code} {resp}")
+        ok, info = set_status(public_id, status, tokens, names, state, args.note)
+        save_json(state_path, state)
+        print(f"{now} {info}")
+        sys.exit(0 if ok else 1)
 
     new_count, errors = 0, []
     for pid, token in tokens.items():
@@ -183,13 +234,20 @@ def main():
                 continue
             if o.get("status") != "new" or oid in state["sent"]:
                 continue
-            notify(fmt_order(o, names.get(pid, pid)))
-            state["sent"][oid] = {"point": pid, "at": now}
+            mid = notify(fmt_order(o, names.get(pid, pid)), oid)
+            state["sent"][oid] = {"point": pid, "at": now, "message_id": mid}
             new_count += 1
+    pressed = 0
+    if not args.list and cfg("NOTIFY", "stdout") == "telegram":
+        try:
+            pressed = process_buttons(tokens, names, state)
+        except Exception as e:
+            errors.append(f"telegram: {e}")
     if not args.list:
         save_json(state_path, state)
-    print(f"{now} точек {len(tokens)}, новых заказов {new_count}"
-          + (f", ошибки: {'; '.join(errors)}" if errors else ""), flush=True)
+    if args.list or new_count or pressed or errors or cfg("ORDERS_VERBOSE") == "1":
+        print(f"{now} точек {len(tokens)}, новых заказов {new_count}, нажатий кнопок {pressed}"
+              + (f", ошибки: {'; '.join(errors)}" if errors else ""), flush=True)
 
 
 if __name__ == "__main__":

@@ -65,21 +65,22 @@ ssh host 'cd /opt/beautyscale-103 && python3 -I tilda_yml_to_103.py && tail -3 r
 Локально без загрузки: `python3 -I tilda_yml_to_103.py --no-upload` (на Mac с python.org
 нужен `Install Certificates.command`, иначе ошибка SSL при скачивании фида).
 
-## Заказы с 103.by (заготовка, 04.12.2026)
+## Заказы с 103.by (работает с 04.12.2026)
 
-`orders_103.py` забирает заказы всех 7 точек по API 103.by (выжимка API: `API.md`) и присылает менеджеру каждый новый заказ один раз;
-`--set <номер> accepted|rejected` меняет статус в 103.by (покупатель получает SMS). Проверено на имитации API: формат заказа,
-без повторов, смена статуса. Куда отправлять заказы (Telegram или e-mail), решает клиент: пока заказ печатается в журнал.
-Скрипт лежит на сервере, автозапуск (cron) не включён.
+`orders_103.py` каждую минуту (cron, с `flock`) забирает заказы всех 7 точек по API 103.by (выжимка API: `API.md`) и присылает каждый новый заказ
+один раз в Telegram-группу «Заказы 103.by» (id `-5470955871`; в ней Ксюша, @beautyscaleby и бот @beautyscale_103_bot). Под заказом кнопки
+«Подтвердить» и «Отклонить»: нажатие меняет статус в 103.by (покупателю уходит SMS), в сообщении появляется «ПОДТВЕРЖДЁН/ОТКЛОНЁН: имя, время».
+Повторное нажатие говорит «Заказ уже обработан». Нажатия кнопок обрабатываются в течение минуты. Токены точек: `/opt/beautyscale-103/tokens.json`,
+токен бота и id группы: `.env` (`TG_BOT_TOKEN`, `TG_CHAT_ID`, `NOTIFY=telegram`), всё на сервере, в git нет.
+Журнал `/opt/beautyscale-103/orders.log` пишется, только когда есть новый заказ, нажатие или ошибка.
 
-Токены точек: только на сервере в `/opt/beautyscale-103/tokens.json` (права 600). Загрузить из файла 103.by (на Mac, из корня репо):
+Проверено 04.12.2026: настоящий Telegram и имитация 103.by: тестовый заказ с кнопками пришёл в группу, «Подтвердить» ушло в API как `accepted`, сообщение обновилось.
+Настоящий заказ через 103.by ещё не проходил (форма на `/cart-103` ждёт настройки 103.by).
 
-```bash
-python3 -I integrations/103by/import_tokens.py "$HOME/Downloads/Beauty Scale(tokens).xlsx" /tmp/bs103_tokens.json && scp /tmp/bs103_tokens.json host:/opt/beautyscale-103/tokens.json && ssh host 'chmod 600 /opt/beautyscale-103/tokens.json' && rm /tmp/bs103_tokens.json
-```
-
-Проверка доступа (ничего не меняет): `ssh host 'cd /opt/beautyscale-103 && python3 -I orders_103.py --list'`.
+Проверка доступа к API (ничего не меняет): `ssh host 'cd /opt/beautyscale-103 && python3 -I orders_103.py --list'`.
+Ручная смена статуса: `python3 -I orders_103.py --set 180620-9872 accepted --note "Ждём вас"`.
+Токены точек заново загрузить: `integrations/103by/import_tokens.py` (команда в истории `PLAN.md`: `python3 -I import_tokens.py "<xlsx>" out.json`, затем `scp` на сервер, права 600).
 
 ## Отключить
 
-`ssh host 'crontab -l | grep -v beautyscale-103 | crontab -'`; в Tilda выключить YML-синхронизацию.
+`ssh host 'crontab -l | grep -v beautyscale-103 | crontab -'` (выключает и выгрузку остатков, и приём заказов); в Tilda выключить YML-синхронизацию. Только приём заказов: `ssh host 'crontab -l | grep -v orders_103.py | crontab -'`.
