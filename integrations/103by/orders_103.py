@@ -35,6 +35,7 @@ HERE = Path(__file__).resolve().parent
 API = "https://pharmacy-order.103.by/v1"
 STATUSES = {"accepted": "подтверждён", "rejected": "отклонён",
             "purchased": "выкуплен", "not_purchased": "не выкуплен"}
+# canceled выставляет только 103.by (покупатель отменил на их сайте), мы его не ставим
 
 
 def load_env(path):
@@ -133,6 +134,19 @@ def tg(method, **params):
         return json.load(r)["result"]
 
 
+def kb_new(order_id):
+    return {"inline_keyboard": [[{"text": "Подтвердить", "callback_data": f"accepted:{order_id}"},
+                                 {"text": "Отклонить", "callback_data": f"rejected:{order_id}"}]]}
+
+
+def kb_accepted(order_id):
+    return {"inline_keyboard": [[{"text": "Выкуплен", "callback_data": f"purchased:{order_id}"},
+                                 {"text": "Не выкуплен", "callback_data": f"not_purchased:{order_id}"}]]}
+
+
+MARKS = {"accepted": "ПОДТВЕРЖДЁН", "rejected": "ОТКЛОНЁН", "purchased": "ВЫКУПЛЕН", "not_purchased": "НЕ ВЫКУПЛЕН"}
+
+
 def notify(text, order_id):
     """Отправить заказ менеджеру. Возвращает id сообщения в Telegram (или None)."""
     mode = cfg("NOTIFY", "stdout")
@@ -141,9 +155,7 @@ def notify(text, order_id):
         return None
     if mode == "telegram":
         text = text.rsplit("\n", 1)[0]  # строку с командами --set в Telegram не показываем
-        kb = {"inline_keyboard": [[{"text": "Подтвердить", "callback_data": f"accepted:{order_id}"},
-                                   {"text": "Отклонить", "callback_data": f"rejected:{order_id}"}]]}
-        return tg("sendMessage", chat_id=cfg("TG_CHAT_ID"), text=text, reply_markup=kb)["message_id"]
+        return tg("sendMessage", chat_id=cfg("TG_CHAT_ID"), text=text, reply_markup=kb_new(order_id))["message_id"]
     raise SystemExit(f"NOTIFY={mode}: способ не поддерживается")
 
 
@@ -176,19 +188,27 @@ def process_buttons(tokens, names, state):
             continue  # чужие чаты игнорируем
         status, _, public_id = (cq.get("data") or "").partition(":")
         who = cq["from"].get("first_name") or cq["from"].get("username") or "сотрудник"
-        if status not in ("accepted", "rejected") or not public_id:
+        if status not in MARKS or not public_id:
             continue
-        if state["sent"].get(public_id, {}).get("status") in ("accepted", "rejected"):
+        cur = state["sent"].get(public_id, {}).get("status")
+        # new -> accepted|rejected; accepted -> purchased|not_purchased; дальше менять нельзя
+        allowed = {None: ("accepted", "rejected"), "accepted": ("purchased", "not_purchased")}.get(cur, ())
+        if state["sent"].get(public_id, {}).get("canceled"):
+            allowed = ()  # покупатель отменил заказ на 103.by: менять статус нельзя
+        if status not in allowed:
             tg("answerCallbackQuery", callback_query_id=cq["id"], text="Заказ уже обработан")
             continue
         ok, info = set_status(public_id, status, tokens, names, state)
         print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {info} (нажал {who})", flush=True)
         tg("answerCallbackQuery", callback_query_id=cq["id"],
-           text="Готово, покупателю уйдёт SMS" if ok else "Не удалось, попробуйте ещё раз")
+           text=("Готово, покупателю уйдёт SMS" if status in ("accepted", "rejected") else "Готово")
+           if ok else "Не удалось, попробуйте ещё раз")
         if ok:
-            mark = "ПОДТВЕРЖДЁН" if status == "accepted" else "ОТКЛОНЁН"
-            tg("editMessageText", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
-               text=f"{msg.get('text', '')}\n\n{mark}: {who}, {datetime.now():%d.%m %H:%M}")
+            edit = {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"],
+                    "text": f"{msg.get('text', '')}\n\n{MARKS[status]}: {who}, {datetime.now():%d.%m %H:%M}"}
+            if status == "accepted":
+                edit["reply_markup"] = kb_accepted(public_id)  # дальше: выкуплен / не выкуплен
+            tg("editMessageText", **edit)
             done += 1
     return done
 
@@ -231,6 +251,19 @@ def main():
             oid = o.get("public_id")
             if args.list:
                 print(f"{names.get(pid, pid)} | {oid} | {o.get('status')} | {o.get('date_create')}")
+                continue
+            if o.get("status") == "canceled" and oid in state["sent"] and not state["sent"][oid].get("canceled"):
+                rec = state["sent"][oid]
+                rec["canceled"] = True
+                if cfg("NOTIFY", "stdout") == "telegram" and rec.get("message_id"):
+                    tg("sendMessage", chat_id=cfg("TG_CHAT_ID"), reply_to_message_id=rec["message_id"],
+                       text=f"Покупатель отменил заказ {oid} на сайте 103.by. Обрабатывать не нужно.")
+                    try:
+                        tg("editMessageReplyMarkup", chat_id=cfg("TG_CHAT_ID"), message_id=rec["message_id"],
+                           reply_markup={"inline_keyboard": []})
+                    except Exception:
+                        pass
+                new_count += 1
                 continue
             if o.get("status") != "new" or oid in state["sent"]:
                 continue
