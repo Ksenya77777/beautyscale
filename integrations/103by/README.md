@@ -65,6 +65,21 @@ ssh host 'cd /opt/beautyscale-103 && python3 -I tilda_yml_to_103.py && tail -3 r
 Локально без загрузки: `python3 -I tilda_yml_to_103.py --no-upload` (на Mac с python.org
 нужен `Install Certificates.command`, иначе ошибка SSL при скачивании фида).
 
+## Заказы с 103.by (заготовка, 04.12.2026)
+
+`orders_103.py` забирает заказы всех 7 точек по API 103.by (выжимка API: `API.md`) и присылает менеджеру каждый новый заказ один раз;
+`--set <номер> accepted|rejected` меняет статус в 103.by (покупатель получает SMS). Проверено на имитации API: формат заказа,
+без повторов, смена статуса. Куда отправлять заказы (Telegram или e-mail), решает клиент: пока заказ печатается в журнал.
+Скрипт лежит на сервере, автозапуск (cron) не включён.
+
+Токены точек: только на сервере в `/opt/beautyscale-103/tokens.json` (права 600). Загрузить из файла 103.by (на Mac, из корня репо):
+
+```bash
+python3 -I integrations/103by/import_tokens.py "$HOME/Downloads/Beauty Scale(tokens).xlsx" /tmp/bs103_tokens.json && scp /tmp/bs103_tokens.json host:/opt/beautyscale-103/tokens.json && ssh host 'chmod 600 /opt/beautyscale-103/tokens.json' && rm /tmp/bs103_tokens.json
+```
+
+Проверка доступа (ничего не меняет): `ssh host 'cd /opt/beautyscale-103 && python3 -I orders_103.py --list'`.
+
 ## Отключить
 
 `ssh host 'crontab -l | grep -v beautyscale-103 | crontab -'`; в Tilda выключить YML-синхронизацию.
