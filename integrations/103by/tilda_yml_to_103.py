@@ -77,6 +77,16 @@ def load_barcodes(path):
                 for r in csv.DictReader(f, delimiter=";") if r.get("id") and r.get("barcode")}
 
 
+def load_volumes(path):
+    """Необязательная таблица объёмов: CSV id;volume (например «250 мл»). Объём дописывается к названию,
+    если в названии его ещё нет (103.by просит объём в выгрузке, 04.12.2026)."""
+    if not path.exists():
+        return {}
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        return {r["id"].strip(): r["volume"].strip()
+                for r in csv.DictReader(f, delimiter=";") if r.get("id") and r.get("volume")}
+
+
 def text(el, tag):
     node = el.find(tag)
     return (node.text or "").strip() if node is not None and node.text else ""
@@ -90,8 +100,9 @@ def param(el, names):
 
 
 def build_rows(yml_bytes, brands, apteka, exclude_re, only_in_stock=True, only_with_brand=True,
-               barcodes=None):
+               barcodes=None, volumes=None):
     barcodes = barcodes or {}
+    volumes = volumes or {}
     root = ET.fromstring(yml_bytes)
     feed_date = root.get("date", "")
     rows, skipped = [], {"no_stock": 0, "excluded": 0, "no_price": 0, "no_brand": 0}
@@ -102,6 +113,9 @@ def build_rows(yml_bytes, brands, apteka, exclude_re, only_in_stock=True, only_w
         if not oid or oid in seen:
             continue
         seen.add(oid)
+        vol = volumes.get(oid)
+        if vol and not re.search(r"\d\s*(мл|ml|г|гр|g|л|l)\b", name, re.I):
+            name = f"{name} {vol}"
         if exclude_re and re.search(exclude_re, name, re.I):
             skipped["excluded"] += 1
             continue
@@ -209,6 +223,7 @@ def main():
         only_in_stock=cfg("ONLY_IN_STOCK", "1") == "1",
         only_with_brand=cfg("ONLY_WITH_BRAND", "1") == "1",
         barcodes=load_barcodes(Path(cfg("BARCODES_FILE", str(HERE / "barcodes.csv")))),
+        volumes=load_volumes(Path(cfg("VOLUMES_FILE", str(HERE / "volumes.csv")))),
     )
     if not rows:
         sys.exit("В фиде нет товаров для выгрузки, файл не отправлен (защита от пустой выгрузки)")
