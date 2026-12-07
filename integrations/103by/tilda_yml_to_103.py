@@ -87,6 +87,13 @@ def load_volumes(path):
                 for r in csv.DictReader(f, delimiter=";") if r.get("id") and r.get("volume")}
 
 
+def load_excluded_ids(path):
+    """Необязательный список UID товаров, которые не выгружаем в 103.by (по одному в строке, # комментарий)."""
+    if not path.exists():
+        return set()
+    return {l.split("#")[0].strip() for l in path.read_text(encoding="utf-8-sig").splitlines() if l.split("#")[0].strip()}
+
+
 def text(el, tag):
     node = el.find(tag)
     return (node.text or "").strip() if node is not None and node.text else ""
@@ -100,9 +107,10 @@ def param(el, names):
 
 
 def build_rows(yml_bytes, brands, apteka, exclude_re, only_in_stock=True, only_with_brand=True,
-               barcodes=None, volumes=None):
+               barcodes=None, volumes=None, excluded_ids=None):
     barcodes = barcodes or {}
     volumes = volumes or {}
+    excluded_ids = excluded_ids or set()
     root = ET.fromstring(yml_bytes)
     feed_date = root.get("date", "")
     rows, skipped = [], {"no_stock": 0, "excluded": 0, "no_price": 0, "no_brand": 0}
@@ -113,6 +121,9 @@ def build_rows(yml_bytes, brands, apteka, exclude_re, only_in_stock=True, only_w
         if not oid or oid in seen:
             continue
         seen.add(oid)
+        if oid in excluded_ids:
+            skipped["excluded"] += 1
+            continue
         vol = volumes.get(oid)
         if vol and not re.search(r"\d\s*(мл|ml|г|гр|g|л|l)\b", name, re.I):
             name = f"{name} {vol}"
@@ -224,6 +235,7 @@ def main():
         only_with_brand=cfg("ONLY_WITH_BRAND", "1") == "1",
         barcodes=load_barcodes(Path(cfg("BARCODES_FILE", str(HERE / "barcodes.csv")))),
         volumes=load_volumes(Path(cfg("VOLUMES_FILE", str(HERE / "volumes.csv")))),
+        excluded_ids=load_excluded_ids(Path(cfg("EXCLUDED_IDS_FILE", str(HERE / "excluded_ids.txt")))),
     )
     if not rows:
         sys.exit("В фиде нет товаров для выгрузки, файл не отправлен (защита от пустой выгрузки)")
