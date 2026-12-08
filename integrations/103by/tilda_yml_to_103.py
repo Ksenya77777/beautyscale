@@ -106,8 +106,16 @@ def param(el, names):
     return ""
 
 
+def load_extra_items(path):
+    """Товары без остатка, которых нет в YML-фиде Tilda: CSV id;brand;name;price;barcode (выгружаются с количеством 0)."""
+    if not path.exists():
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        return [r for r in csv.DictReader(f, delimiter=";") if r.get("id") and r.get("barcode")]
+
+
 def build_rows(yml_bytes, brands, apteka, exclude_re, only_in_stock=True, only_with_brand=True,
-               barcodes=None, volumes=None, excluded_ids=None):
+               barcodes=None, volumes=None, excluded_ids=None, extra_items=None):
     barcodes = barcodes or {}
     volumes = volumes or {}
     excluded_ids = excluded_ids or set()
@@ -158,6 +166,23 @@ def build_rows(yml_bytes, brands, apteka, exclude_re, only_in_stock=True, only_w
             "count": str(count),
             "price": price,
             "barcode": barcode,
+        })
+    for it in extra_items or []:
+        oid = it["id"].strip()
+        if oid in seen or oid in excluded_ids:
+            continue
+        seen.add(oid)
+        vendor = it.get("brand", "").strip()
+        brand = brands.get(vendor, {})
+        rows.append({
+            "apteka": apteka,
+            "drug": re.sub(r"\s+", " ", it["name"].lstrip("#& ")).strip(),
+            "id": oid,
+            "producer": brand.get("producer") or vendor,
+            "country": brand.get("country", ""),
+            "count": "0",
+            "price": f"{float(it['price']):.2f}".replace(".", ","),
+            "barcode": it["barcode"].strip(),
         })
     rows.sort(key=lambda r: r["drug"].lower())
     return rows, skipped, feed_date
@@ -236,6 +261,7 @@ def main():
         barcodes=load_barcodes(Path(cfg("BARCODES_FILE", str(HERE / "barcodes.csv")))),
         volumes=load_volumes(Path(cfg("VOLUMES_FILE", str(HERE / "volumes.csv")))),
         excluded_ids=load_excluded_ids(Path(cfg("EXCLUDED_IDS_FILE", str(HERE / "excluded_ids.txt")))),
+        extra_items=load_extra_items(Path(cfg("EXTRA_ITEMS_FILE", str(HERE / "oos_items.csv")))),
     )
     if not rows:
         sys.exit("В фиде нет товаров для выгрузки, файл не отправлен (защита от пустой выгрузки)")
