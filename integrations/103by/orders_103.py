@@ -175,9 +175,16 @@ def set_status(public_id, status, tokens, names, state, note=""):
     return False, f"заказ {public_id}: статус не изменён, ответ {code} {resp}"
 
 
-def process_buttons(tokens, names, state):
+def answer_cb(cq_id, text):
+    try:
+        tg("answerCallbackQuery", callback_query_id=cq_id, text=text)
+    except Exception:
+        pass  # запрос устарел (Telegram даёт ~15 с): на результат это не влияет
+
+
+def process_buttons(tokens, names, state, wait=0):
     """Забрать нажатия кнопок «Подтвердить»/«Отклонить» из Telegram и передать в 103.by."""
-    updates = tg("getUpdates", offset=state.get("tg_offset", 0), timeout=0,
+    updates = tg("getUpdates", offset=state.get("tg_offset", 0), timeout=wait,
                  allowed_updates=["callback_query"])
     done = 0
     for u in updates:
@@ -196,13 +203,12 @@ def process_buttons(tokens, names, state):
         if state["sent"].get(public_id, {}).get("canceled"):
             allowed = ()  # покупатель отменил заказ на 103.by: менять статус нельзя
         if status not in allowed:
-            tg("answerCallbackQuery", callback_query_id=cq["id"], text="Заказ уже обработан")
+            answer_cb(cq["id"], "Заказ уже обработан")
             continue
         ok, info = set_status(public_id, status, tokens, names, state)
         print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {info} (нажал {who})", flush=True)
-        tg("answerCallbackQuery", callback_query_id=cq["id"],
-           text=("Готово, покупателю уйдёт SMS" if status in ("accepted", "rejected") else "Готово")
-           if ok else "Не удалось, попробуйте ещё раз")
+        answer_cb(cq["id"], ("Готово, покупателю уйдёт SMS" if status in ("accepted", "rejected") else "Готово")
+                  if ok else "Не удалось, попробуйте ещё раз")
         if ok:
             edit = {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"],
                     "text": f"{msg.get('text', '')}\n\n{MARKS[status]}: {who}, {datetime.now():%d.%m %H:%M}"}
@@ -272,10 +278,20 @@ def main():
             new_count += 1
     pressed = 0
     if not args.list and cfg("NOTIFY", "stdout") == "telegram":
-        try:
-            pressed = process_buttons(tokens, names, state)
-        except Exception as e:
-            errors.append(f"telegram: {e}")
+        deadline = time.time() + int(cfg("BUTTONS_LOOP_SEC", "50"))
+        while True:
+            try:
+                n = process_buttons(tokens, names, state, wait=10 if time.time() < deadline - 12 else 0)
+                pressed += n
+                if n:
+                    save_json(state_path, state)
+            except Exception as e:
+                errors.append(f"telegram: {e}")
+                break
+            if time.time() >= deadline - 1:
+                break
+            if time.time() >= deadline - 12:
+                time.sleep(1)
     if not args.list:
         save_json(state_path, state)
     if args.list or new_count or pressed or errors or cfg("ORDERS_VERBOSE") == "1":
